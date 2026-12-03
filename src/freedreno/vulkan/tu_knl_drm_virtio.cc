@@ -327,7 +327,9 @@ virtio_device_init(struct tu_device *dev)
             vk_zalloc(&instance->vk.alloc, sizeof(*vdev), 8,
                       VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
    if (!vdev) {
-      close(fd);
+      /* fd is always -1 on Windows, and the UCRT fast-fails close(-1). */
+      if (fd >= 0)
+         close(fd);
       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
    };
 
@@ -344,7 +346,11 @@ virtio_device_init(struct tu_device *dev)
       u_vector_finish(&vdev->zombie_vmas_stage_2);
       vk_free(&instance->vk.alloc, vdev);
       dev->vdev = NULL;
-      close(fd);
+      /* A failed host context (e.g. out of drm2kgsl VA slices) must fail
+       * vkCreateDevice, not terminate the process through close(-1). */
+      if (fd >= 0)
+         close(fd);
+      dev->fd = -1;
       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
                                "failed to connect virtio DRM context");
    }
