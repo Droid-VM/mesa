@@ -1469,7 +1469,7 @@ else
   # own sections and GC the sections after linking.  This lets drivers
   # drop shared code unused by that specific driver (particularly
   # relevant for Vulkan drivers).
-  if cc.links('static char unused() { return 5; } int main() { return 0; }',
+  if host_machine.cpu() != 'arm64ec' and cc.links('static char unused() { return 5; } int main() { return 0; }',
               args : '-Wl,--gc-sections', name : 'gc-sections')
     ld_args_gc_sections += '-Wl,--gc-sections'
     _trial_c += ['-ffunction-sections', '-fdata-sections']
