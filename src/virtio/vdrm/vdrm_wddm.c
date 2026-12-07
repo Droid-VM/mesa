@@ -1586,7 +1586,22 @@ wddm_bo_close(struct vdrm_device *vdev, uint32_t handle)
       unmap.handle = alloc.kmt;
       unmap.flags = VIRTIO_WDDM_BLOB_MAP_FLAGS_UNMAP;
       unmap.ptr.ptr = alloc.map;
-      wddm_escape(w, w->h_device, 0, &unmap, sizeof(unmap));
+      NTSTATUS status = wddm_escape(w, w->h_device, 0, &unmap, sizeof(unmap));
+
+      /* 适配器已移除时 escape 到不了 KMD。KMD 在拆设备时已撤掉这段映射，并在原地
+       * 补了一块按需清零的私有内存（防止残留访问 AV）；这块归本进程，只能在这里
+       * 释放，否则每次热更新都在 DWM/Explorer 里留下一份 commit。还是 KMD 映射
+       * 的话 VirtualFree 会失败，不会误伤。 */
+      if (status == (NTSTATUS)0xC00002B6L /* STATUS_DEVICE_REMOVED */) {
+         MEMORY_BASIC_INFORMATION mbi;
+         if (VirtualQuery(alloc.map, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+             mbi.Type == MEM_PRIVATE && mbi.State == MEM_COMMIT &&
+             mbi.AllocationBase) {
+            BOOL ok = VirtualFree(mbi.AllocationBase, 0, MEM_RELEASE);
+            WDDM_DEBUG("bo_close: adapter removed, release placeholder %p: %d\n",
+                       mbi.AllocationBase, ok);
+         }
+      }
    }
 
    /* 导入项的 allocation 归持有者（UMD / 开出它的那个进程），这里销毁就是双重
