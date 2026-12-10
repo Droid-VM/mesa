@@ -10,18 +10,22 @@
 #include "pipe/p_state.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
-#include "freedreno/freedreno_screen.h"
-#include "drm-uapi/drm.h"
+#include "util/driconf.h"
+#include "util/xmlconfig.h"
+#include "freedreno/drm/freedreno_drm_public.h"
 
 struct pipe_screen *
 fd_wgl_create_screen(void)
 {
-   struct pipe_screen_config config = {0};
-   struct pipe_screen *screen = fd_screen_create(0, NULL, &config);
-   if (!screen) {
-      OutputDebugStringA("wgl_freedreno: fd_screen_create failed\n");
-      return NULL;
-   }
+   static const driOptionDescription options[] = {
+#include "freedreno/driinfo_freedreno.h"
+   };
+   driOptionCache info = {0}, cache = {0};
+   driParseOptionInfo(&info, options, ARRAY_SIZE(options));
+   struct pipe_screen_config config = {.options = &cache, .options_info = &info};
+   struct pipe_screen *screen = fd_drm_screen_create_renderonly(-1, NULL, &config);
+   driDestroyOptionCache(&cache);
+   driDestroyOptionInfo(&info);
    return screen;
 }
 
