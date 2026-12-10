@@ -1,143 +1,67 @@
 /* SPDX-License-Identifier: MIT */
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include "wgl_freedreno.h"
 #include "pipe/p_screen.h"
+#include "pipe/p_context.h"
+#include "pipe/p_state.h"
 #include "util/u_inlines.h"
 #include "util/format/u_format.h"
-#include "util/driconf.h"
-#include "util/xmlconfig.h"
-#include "freedreno/drm/freedreno_drm_public.h"
+#include "freedreno/freedreno_screen.h"
+#include "drm-uapi/drm.h"
 
 struct pipe_screen *
 fd_wgl_create_screen(void)
 {
-   static const driOptionDescription options[] = {
-#include "freedreno/driinfo_freedreno.h"
-   };
-   driOptionCache info = {0}, cache = {0};
-   driParseOptionInfo(&info, options, ARRAY_SIZE(options));
-   struct pipe_screen_config config = {.options = &cache, .options_info = &info};
-   struct pipe_screen *screen = fd_drm_screen_create_renderonly(-1, NULL, &config);
-   driDestroyOptionCache(&cache);
-   driDestroyOptionInfo(&info);
+   struct pipe_screen_config config = {0};
+   struct pipe_screen *screen = fd_screen_create(0, NULL, &config);
+   if (!screen) {
+      OutputDebugStringA("wgl_freedreno: fd_screen_create failed\n");
+      return NULL;
+   }
    return screen;
 }
 
-struct fd_wgl_slot {
+struct fd_wgl_dib {
    HDC mem_dc;
    HBITMAP dib;
    HGDIOBJ old_obj;
    uint8_t *bits;
    unsigned width;
    unsigned height;
-   HWND hwnd;
 };
 
-struct fd_wgl_presenter {
-   SRWLOCK lock;
-   CONDITION_VARIABLE work_cv;
-   CONDITION_VARIABLE done_cv;
-   struct fd_wgl_slot slots[2];
-   int blitting_slot;
-   int pending_slot;
-   int writing_slot;
-   int next_slot;
-   bool sync_present;
-   bool thread_started;
-};
+static SRWLOCK fd_wgl_dib_lock = SRWLOCK_INIT;
+static struct fd_wgl_dib fd_wgl_dib;
 
-static INIT_ONCE fd_wgl_once = INIT_ONCE_STATIC_INIT;
-static struct fd_wgl_presenter fd_wgl_state;
-
-static DWORD WINAPI
-fd_wgl_present_thread(LPVOID param)
+static void
+fd_wgl_dib_destroy(struct fd_wgl_dib *d)
 {
-   struct fd_wgl_presenter *p = (struct fd_wgl_presenter *)param;
-
-   AcquireSRWLockExclusive(&p->lock);
-   for (;;) {
-      while (p->pending_slot < 0)
-         SleepConditionVariableSRW(&p->work_cv, &p->lock, INFINITE, 0);
-
-      int s = p->pending_slot;
-      p->pending_slot = -1;
-      p->blitting_slot = s;
-
-      HWND hwnd = p->slots[s].hwnd;
-      HDC mem_dc = p->slots[s].mem_dc;
-      int w = (int)p->slots[s].width;
-      int h = (int)p->slots[s].height;
-      ReleaseSRWLockExclusive(&p->lock);
-
-      if (hwnd && mem_dc && w > 0 && h > 0) {
-         HDC dst = GetDC(hwnd);
-         if (dst) {
-            BitBlt(dst, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            ReleaseDC(hwnd, dst);
-         }
-      }
-
-      AcquireSRWLockExclusive(&p->lock);
-      p->blitting_slot = -1;
-      WakeAllConditionVariable(&p->done_cv);
+   if (d->mem_dc) {
+      if (d->old_obj)
+         SelectObject(d->mem_dc, d->old_obj);
+      if (d->dib)
+         DeleteObject(d->dib);
+      DeleteDC(d->mem_dc);
    }
-   return 0;
-}
-
-static BOOL CALLBACK
-fd_wgl_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
-{
-   (void)once;
-   (void)param;
-   (void)ctx;
-
-   struct fd_wgl_presenter *p = &fd_wgl_state;
-   InitializeSRWLock(&p->lock);
-   InitializeConditionVariable(&p->work_cv);
-   InitializeConditionVariable(&p->done_cv);
-   p->blitting_slot = -1;
-   p->pending_slot = -1;
-   p->writing_slot = -1;
-   p->next_slot = 0;
-
-   char env[16] = {0};
-   DWORD n = GetEnvironmentVariableA("FD_WGL_SYNC_PRESENT", env, sizeof(env));
-   p->sync_present = (n > 0 && env[0] != '0');
-
-   if (!p->sync_present) {
-      HANDLE th = CreateThread(NULL, 0, fd_wgl_present_thread, p, 0, NULL);
-      if (th) {
-         CloseHandle(th);
-         p->thread_started = true;
-      } else {
-         p->sync_present = true;
-      }
-   }
-   return TRUE;
+   d->mem_dc = NULL;
+   d->dib = NULL;
+   d->old_obj = NULL;
+   d->bits = NULL;
+   d->width = 0;
+   d->height = 0;
 }
 
 static bool
-fd_wgl_ensure_slot(struct fd_wgl_slot *slot, unsigned w, unsigned h)
+fd_wgl_ensure_dib(struct fd_wgl_dib *d, unsigned w, unsigned h)
 {
-   if (slot->bits && slot->width == w && slot->height == h)
+   if (d->bits && d->width == w && d->height == h)
       return true;
 
-   if (slot->mem_dc) {
-      if (slot->old_obj)
-         SelectObject(slot->mem_dc, slot->old_obj);
-      if (slot->dib)
-         DeleteObject(slot->dib);
-      DeleteDC(slot->mem_dc);
-   }
-   slot->mem_dc = NULL;
-   slot->dib = NULL;
-   slot->old_obj = NULL;
-   slot->bits = NULL;
-   slot->width = 0;
-   slot->height = 0;
+   fd_wgl_dib_destroy(d);
 
    HDC mem_dc = CreateCompatibleDC(NULL);
    if (!mem_dc)
@@ -160,12 +84,12 @@ fd_wgl_ensure_slot(struct fd_wgl_slot *slot, unsigned w, unsigned h)
       return false;
    }
 
-   slot->mem_dc = mem_dc;
-   slot->dib = dib;
-   slot->old_obj = SelectObject(mem_dc, dib);
-   slot->bits = (uint8_t *)bits;
-   slot->width = w;
-   slot->height = h;
+   d->mem_dc = mem_dc;
+   d->dib = dib;
+   d->old_obj = SelectObject(mem_dc, dib);
+   d->bits = (uint8_t *)bits;
+   d->width = w;
+   d->height = h;
    return true;
 }
 
@@ -220,52 +144,20 @@ fd_wgl_present(struct pipe_context *ctx, struct pipe_resource *res, HDC hdc)
    if (!w || !h)
       return;
 
-   InitOnceExecuteOnce(&fd_wgl_once, fd_wgl_init_once, NULL, NULL);
-   struct fd_wgl_presenter *p = &fd_wgl_state;
-
    struct pipe_transfer *transfer = NULL;
    const void *map = pipe_texture_map(ctx, res, 0, 0, PIPE_MAP_READ,
                                       0, 0, w, h, &transfer);
    if (!map)
       return;
 
-   HWND hwnd = p->thread_started ? WindowFromDC(hdc) : NULL;
-   bool use_async = (hwnd != NULL && !p->sync_present);
-
-   AcquireSRWLockExclusive(&p->lock);
-   while (p->writing_slot >= 0)
-      SleepConditionVariableSRW(&p->done_cv, &p->lock, INFINITE, 0);
-
-   int s;
-   if (p->blitting_slot >= 0) {
-      s = p->blitting_slot ^ 1;
-      if (p->pending_slot == s)
-         p->pending_slot = -1;
-   } else if (p->pending_slot >= 0) {
-      s = p->pending_slot ^ 1;
-   } else {
-      s = p->next_slot;
-      p->next_slot ^= 1;
-   }
-   p->writing_slot = s;
-   ReleaseSRWLockExclusive(&p->lock);
-
-   struct fd_wgl_slot *slot = &p->slots[s];
-   bool ok = fd_wgl_ensure_slot(slot, w, h) &&
-             fd_wgl_copy_to_bgra(slot->bits, w, h, res->format, map, transfer->stride);
+   AcquireSRWLockExclusive(&fd_wgl_dib_lock);
+   bool ok = fd_wgl_ensure_dib(&fd_wgl_dib, w, h) &&
+             fd_wgl_copy_to_bgra(fd_wgl_dib.bits, w, h, res->format, map, transfer->stride);
    pipe_texture_unmap(ctx, transfer);
 
-   if (ok && !use_async) {
-      BitBlt(hdc, 0, 0, (int)w, (int)h, slot->mem_dc, 0, 0, SRCCOPY);
+   if (ok) {
+      BitBlt(hdc, 0, 0, (int)w, (int)h, fd_wgl_dib.mem_dc, 0, 0, SRCCOPY);
+      GdiFlush();
    }
-
-   AcquireSRWLockExclusive(&p->lock);
-   p->writing_slot = -1;
-   if (ok && use_async) {
-      slot->hwnd = hwnd;
-      p->pending_slot = s;
-      WakeConditionVariable(&p->work_cv);
-   }
-   WakeAllConditionVariable(&p->done_cv);
-   ReleaseSRWLockExclusive(&p->lock);
+   ReleaseSRWLockExclusive(&fd_wgl_dib_lock);
 }
