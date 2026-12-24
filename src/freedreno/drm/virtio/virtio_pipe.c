@@ -7,6 +7,7 @@
 #include "util/libsync.h"
 #endif
 #include "util/slab.h"
+#include "util/os_time.h"
 
 #include "freedreno_ringbuffer_sp.h"
 #include "virtio_priv.h"
@@ -117,7 +118,18 @@ virtio_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence, uint64_t ti
          .fence = fence->kfence,
    };
    struct msm_ccmd_submitqueue_query_rsp *rsp;
-   int64_t end_time = os_time_get_nano() + timeout;
+   /* DroidVM_F: callers may pass OS_TIMEOUT_INFINITE.  If the host keeps
+    * replying -ETIMEDOUT for a fence that never retires, the loop below
+    * never exits and the guest freezes.  Cap the wait so we can recover.
+    */
+   const int64_t now = os_time_get_nano();
+   uint64_t wait_ns = timeout == OS_TIMEOUT_INFINITE ?
+      (uint64_t)30 * 1000000000 : timeout;
+   /* A caller-supplied uint64_t timeout can overflow int64_t once added to
+    * the current time; clamp it so end_time stays valid. */
+   if (wait_ns > (uint64_t)(INT64_MAX - now))
+      wait_ns = (uint64_t)(INT64_MAX - now);
+   int64_t end_time = now + (int64_t)wait_ns;
    int ret;
 
    /* Do a non-blocking wait to trigger host-side wait-boost,
@@ -135,6 +147,8 @@ virtio_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence, uint64_t ti
       return sync_wait(fence->fence_fd, timeout / 1000000);
 #endif
 
+   uint64_t wait_us = 100;
+
    do {
       rsp = vdrm_alloc_rsp(vdrm, &req.hdr, sizeof(*rsp));
 
@@ -144,9 +158,14 @@ virtio_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence, uint64_t ti
 
       ret = rsp->ret;
 
-      if ((timeout != OS_TIMEOUT_INFINITE) &&
-          (os_time_get_nano() >= end_time))
+      if (os_time_get_nano() >= end_time)
          break;
+
+      if (ret == -ETIMEDOUT) {
+         /* DroidVM_E: never busy-spin on a fence that may never retire. */
+         os_time_sleep(wait_us);
+         wait_us = wait_us < 4000 ? wait_us * 4 : 16000; /* DroidVM: cap 16ms (~1 frame at 60fps) to spare the single-threaded host */
+      }
    } while (ret == -ETIMEDOUT);
 
 out:
