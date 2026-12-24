@@ -4,12 +4,14 @@
  */
 
 #include "util/u_math.h"
+#include "util/log.h"
+#include "util/os_time.h"
 #include "util/perf/cpu_trace.h"
+#include "util/u_atomic.h"
 #include "c11/threads.h"
 
 #ifdef _WIN32
 #include <windows.h>
-#include "util/os_time.h"
 #endif
 
 #include "vdrm.h"
@@ -246,20 +248,31 @@ fence_before(uint32_t a, uint32_t b)
 /**
  * Wait until host has processed the specified request.
  */
+/* The host publishes its progress in shmem->seqno -- shared memory this
+ * process only ever reads.  The load used to be a plain read, so a missed
+ * update made the guest spin forever (observed: 1.2e9 spins with the host
+ * already past the seqno).  Read it atomically.  The timeout is only a
+ * safety net for a host that stops publishing altogether; callers expect the
+ * response to be complete when this returns. */
+#define VDRM_HOST_SYNC_TIMEOUT_MS 10000
+
 void
 vdrm_host_sync(struct vdrm_device *vdev, const struct vdrm_ccmd_req *req)
 {
-#ifdef _WIN32
-   if (!fence_before(vdev->shmem->seqno, req->seqno))
+   if (!fence_before(p_atomic_read(&vdev->shmem->seqno), req->seqno))
       return;
 
+   const int64_t deadline =
+      os_time_get_nano() + (int64_t)VDRM_HOST_SYNC_TIMEOUT_MS * 1000000;
+
+#ifdef _WIN32
    /* Yield briefly for the common case. On a longer wait, park this thread
     * so a vCPU polling the shared page cannot starve the host GPU worker.
     */
    int64_t spin_end = os_time_get_nano() + 150000;
    do {
       thrd_yield();
-      if (!fence_before(vdev->shmem->seqno, req->seqno))
+      if (!fence_before(p_atomic_read(&vdev->shmem->seqno), req->seqno))
          return;
    } while (os_time_get_nano() < spin_end);
 
@@ -268,7 +281,9 @@ vdrm_host_sync(struct vdrm_device *vdev, const struct vdrm_ccmd_req *req)
                                          TIMER_MODIFY_STATE | SYNCHRONIZE);
    if (timer) {
       LARGE_INTEGER delay = { .QuadPart = -1000 }; /* 100 us */
-      while (fence_before(vdev->shmem->seqno, req->seqno)) {
+      while (fence_before(p_atomic_read(&vdev->shmem->seqno), req->seqno)) {
+         if (unlikely(os_time_get_nano() > deadline))
+            break;
          if (!SetWaitableTimerEx(timer, &delay, 0, NULL, NULL, NULL, 0) ||
              WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0)
             break;
@@ -276,6 +291,14 @@ vdrm_host_sync(struct vdrm_device *vdev, const struct vdrm_ccmd_req *req)
       CloseHandle(timer);
    }
 #endif
-   while (fence_before(vdev->shmem->seqno, req->seqno))
+   while (fence_before(p_atomic_read(&vdev->shmem->seqno), req->seqno)) {
+      if (unlikely(os_time_get_nano() > deadline)) {
+         mesa_loge("vdrm: host did not consume seqno %u within %dms "
+                   "(host seqno %u) -- giving up",
+                   req->seqno, VDRM_HOST_SYNC_TIMEOUT_MS,
+                   p_atomic_read(&vdev->shmem->seqno));
+         return;
+      }
       thrd_yield();
+   }
 }
