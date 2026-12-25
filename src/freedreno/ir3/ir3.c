@@ -2065,7 +2065,7 @@ ir3_supports_rpt(struct ir3_compiler *compiler, unsigned opc)
    case 3:
       return opc != OPC_DP2ACC && opc != OPC_DP4ACC;
    case 4:
-      return opc != OPC_RCP;
+      return opc != OPC_RCP && !compiler->info->props.cat4_rpt_quirk;
    default:
       return false;
    }

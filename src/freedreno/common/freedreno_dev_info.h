@@ -501,6 +501,11 @@ struct fd_dev_info {
        * predt/predf and prede).
        */
       bool alias_predication_quirk;
+
+      bool has_fdm_offset_gmem_clamping_disable;
+
+      /* (rptN) on cat4 instructions gives wrong results. */
+      bool cat4_rpt_quirk;
    } props;
 };
 

@@ -1337,6 +1337,15 @@ a8xx_base_raw_magic_regs = [
         [A6XXRegs.REG_A8XX_PC_MODE_CNTL,    0x00003f00],
     ]
 
+a8xx_rb_fdm_raw_magic_regs = a8xx_base_raw_magic_regs + [
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 0, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 1, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 2, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 3, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 4, 0x00000000],
+        [A6XXRegs.REG_A8XX_RB_BIN_FOVEAT_XY_FDM_OFFSET + 5, 0x00000000],
+    ]
+
 a8xx_gen1 = GPUProps(
         reg_size_vec4 = 96,
         sysmem_vpc_attr_buf_size = 131072,
@@ -1506,6 +1515,33 @@ add_gpus([
         fibers_per_sp = 128 * 2 * 16,
         magic_regs = dict(),
         raw_magic_regs = a8xx_base_raw_magic_regs,
+    ))
+
+add_gpus([
+        GPUId(chip_id=0x44051400, name="Adreno (TM) 850"), # virtio guest, patch level 0
+        GPUId(chip_id=0xffff44051431, name="Adreno (TM) 850"),
+        GPUId(chip_id=0x44041400, name="Adreno (TM) 845"), # virtio guest, patch level 0
+        GPUId(chip_id=0xffff44041430, name="Adreno (TM) 845"),
+    ], A6xxGPUInfo(
+        CHIP.A8XX,
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2,
+         GPUProps(
+             shading_rate_matches_vk = True,
+             has_fdm_offset_gmem_clamping_disable = True,
+             cat4_rpt_quirk = True,
+         )],
+        num_ccu = 6,
+        num_slices = 3,
+        tile_align_w = 96,
+        tile_align_h = 32,
+        tile_max_w = 16416,
+        tile_max_h = 16384,
+        num_vsc_pipes = 32,
+        cs_shared_mem_size = 32 * 1024,
+        wave_granularity = 2,
+        fibers_per_sp = 128 * 2 * 16,
+        magic_regs = dict(),
+        raw_magic_regs = a8xx_rb_fdm_raw_magic_regs,
     ))
 
 if __name__ == "__main__":
