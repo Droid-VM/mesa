@@ -1148,6 +1148,13 @@ virtio_bo_init(struct tu_device *dev,
       } else {
          req.flags |= MSM_BO_CACHED;
       }
+   } else if (vdev->vdrm->supports_guest_alloc &&
+              dev->physical_device->has_cached_coherent_memory) {
+      /* DroidVM guest-alloc: the guest virtio-gpu kernel driver always maps guest-allocated
+       * blobs (both drm_gem_shmem and the guest pool) write-back cached, never write-combined.
+       * Report MSM_BO_CACHED_COHERENT so the host imports the dma-buf with WRITEBACK | IOCOHERENT
+       * matching the guest CPU mapping instead of WRITECOMBINE. */
+      req.flags |= MSM_BO_CACHED_COHERENT;
    } else {
       req.flags |= MSM_BO_WC;
    }

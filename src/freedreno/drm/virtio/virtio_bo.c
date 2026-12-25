@@ -311,7 +311,9 @@ virtio_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    if (flags & FD_BO_GPUREADONLY)
       req.flags |= MSM_BO_GPU_READONLY;
 
-   if (flags & FD_BO_CACHED_COHERENT) {
+   if ((flags & FD_BO_CACHED_COHERENT) ||
+       (virtio_dev->vdrm->supports_guest_alloc &&
+        virtio_dev->vdrm->caps.u.msm.has_cached_coherent)) {
       req.flags |= MSM_BO_CACHED_COHERENT;
    } else {
       req.flags |= MSM_BO_WC;
