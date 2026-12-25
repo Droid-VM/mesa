@@ -369,6 +369,14 @@ util_queue_adjust_num_threads(struct util_queue *queue, unsigned num_threads,
    }
 
    if (num_threads < old_num_threads) {
+      /* A util_queue_finish() barrier is in flight: shrinking now would let
+       * workers with thread_index >= num_threads exit without running their
+       * finish job, and the barrier would never be reached. */
+      if (queue->finish_in_flight) {
+         if (!locked)
+            mtx_unlock(&queue->lock);
+         return;
+      }
       util_queue_kill_threads(queue, num_threads, true);
       if (!locked)
          mtx_unlock(&queue->lock);
@@ -492,6 +500,14 @@ util_queue_kill_threads(struct util_queue *queue, unsigned keep_num_threads,
       mtx_lock(&queue->lock);
 
    if (keep_num_threads >= queue->num_threads) {
+      if (!locked)
+         mtx_unlock(&queue->lock);
+      return;
+   }
+
+   /* Don't shrink while a util_queue_finish() barrier is in flight.  Keep
+    * the destroy path (keep_num_threads == 0) working. */
+   if (queue->finish_in_flight && keep_num_threads > 0) {
       if (!locked)
          mtx_unlock(&queue->lock);
       return;
@@ -711,12 +727,16 @@ util_queue_finish(struct util_queue *queue)
     * enough space in the queue and wait for space.
     */
    queue->create_threads_on_demand = false;
+   queue->finish_in_flight++;
 
    fences = malloc(queue->num_threads * sizeof(*fences));
    unsigned num_fences = queue->num_threads;
    util_barrier_init(&barrier, queue->num_threads);
 
-   for (unsigned i = 0; i < queue->num_threads; ++i) {
+   /* util_queue_add_job_locked() can drop queue->lock while waiting for space,
+    * so num_threads may grow concurrently: keep the loop bounded by the
+    * number of fences that were allocated. */
+   for (unsigned i = 0; i < num_fences; ++i) {
       util_queue_fence_init(&fences[i]);
       util_queue_add_job_locked(queue, &barrier, &fences[i],
                                 util_queue_finish_execute, NULL, 0, true);
@@ -728,6 +748,10 @@ util_queue_finish(struct util_queue *queue)
       util_queue_fence_wait(&fences[i]);
       util_queue_fence_destroy(&fences[i]);
    }
+
+   mtx_lock(&queue->lock);
+   queue->finish_in_flight--;
+   mtx_unlock(&queue->lock);
 
    free(fences);
 }

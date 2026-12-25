@@ -231,6 +231,11 @@ struct util_queue {
    unsigned flags;
    int num_queued;
    unsigned max_threads;
+   /* Number of util_queue_finish() calls that have a barrier in flight.
+    * The pool must not shrink while this is non-zero: workers above
+    * num_threads would exit without running their finish job and the
+    * barrier would never be reached. */
+   unsigned finish_in_flight;
    unsigned num_threads; /* decreasing this number will terminate threads */
    int max_jobs;
    int write_idx, read_idx; /* ring buffer pointers */
